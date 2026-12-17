@@ -75,17 +75,64 @@ if [[ ! -e ${ZI[BIN_DIR]}/zi.zsh ]]; then
   return 1
 fi
 
-# Determine ZI[VERSION] after establishing the repository path.
-if [[ -d ${ZI[BIN_DIR]}/.git || -e ${ZI[BIN_DIR]}/.git ]]; then
-  ZI[VERSION]=$(git -C "${ZI[BIN_DIR]}" describe --tags --exact-match 2>/dev/null) || \
-    ZI[VERSION]=$(git -C "${ZI[BIN_DIR]}" rev-parse --short HEAD 2>/dev/null) || \
-    ZI[VERSION]="unknown"
-  [[ -n ${ZI[LOADED_REVISION]} ]] || \
+# Record the loaded revision without forking git on every shell start. HEAD is
+# read directly from the repository (loose ref, then packed-refs, honouring a
+# `gitdir:` file and a linked worktree's `commondir`); only a layout this does
+# not understand, such as reftable, falls back to `git rev-parse HEAD`.
+# ZI[VERSION] needs a tag lookup that cannot peel a loose annotated tag without
+# git, so it is resolved on demand by `zi version` instead of at load time.
+.zi-read-git-head() {
+  builtin emulate -L zsh
+  REPLY=
+  local git_dir="$1/.git" common_dir line ref revision packed_ref
+
+  [[ -e $git_dir ]] || return 1
+  if [[ -f $git_dir ]]; then
+    builtin read -r line < "$git_dir" || [[ -n $line ]] || return 1
+    [[ $line == 'gitdir: '* ]] || return 1
+    git_dir="${line#gitdir: }"
+    [[ $git_dir == /* ]] || git_dir="$1/$git_dir"
+  fi
+  common_dir="$git_dir"
+  if [[ -f $git_dir/commondir ]]; then
+    builtin read -r line < "$git_dir/commondir" || [[ -n $line ]] || return 1
+    common_dir="$line"
+    [[ $common_dir == /* ]] || common_dir="$git_dir/$common_dir"
+  fi
+
+  line=
+  [[ -f $git_dir/HEAD ]] || return 1
+  builtin read -r line < "$git_dir/HEAD" || [[ -n $line ]] || return 1
+  if [[ $line == 'ref: '* ]]; then
+    ref="${line#ref: }"
+    line=
+    if [[ -f $git_dir/$ref ]]; then
+      builtin read -r line < "$git_dir/$ref" || [[ -n $line ]] || return 1
+    elif [[ -f $common_dir/$ref ]]; then
+      builtin read -r line < "$common_dir/$ref" || [[ -n $line ]] || return 1
+    elif [[ -f $common_dir/packed-refs ]]; then
+      while builtin read -r revision packed_ref; do
+        [[ $packed_ref == "$ref" ]] && { line="$revision"; break; }
+      done < "$common_dir/packed-refs"
+    fi
+  fi
+
+  # Accept only a full SHA-1 or SHA-256 object name.
+  [[ ( ${#line} == 40 || ${#line} == 64 ) && $line != *[^0-9a-f]* ]] || return 1
+  REPLY="$line"
+}
+
+# Clear a version resolved by an earlier load; `zi version` resolves it again.
+builtin unset 'ZI[VERSION]'
+if [[ -z ${ZI[LOADED_REVISION]} ]]; then
+  if .zi-read-git-head "${ZI[BIN_DIR]}"; then
+    ZI[LOADED_REVISION]="$REPLY"
+  elif [[ -e ${ZI[BIN_DIR]}/.git ]]; then
     ZI[LOADED_REVISION]=$(git -C "${ZI[BIN_DIR]}" rev-parse HEAD 2>/dev/null) || \
+      ZI[LOADED_REVISION]="unknown"
+  else
     ZI[LOADED_REVISION]="unknown"
-else
-  ZI[VERSION]="unknown"
-  [[ -n ${ZI[LOADED_REVISION]} ]] || ZI[LOADED_REVISION]="unknown"
+  fi
 fi
 
 # Resolve Zi application roots without depending on caller options or creating
@@ -3371,6 +3418,13 @@ zi() {
           fi
           ;;
         (-V|--version|version)
+          if [[ -e ${ZI[BIN_DIR]}/.git ]]; then
+            ZI[VERSION]=$(git -C "${ZI[BIN_DIR]}" describe --tags --exact-match 2>/dev/null) || \
+              ZI[VERSION]=$(git -C "${ZI[BIN_DIR]}" rev-parse --short HEAD 2>/dev/null) || \
+              ZI[VERSION]="unknown"
+          else
+            ZI[VERSION]="unknown"
+          fi
           +zi-message "Zi version: ${ZI[VERSION]}"
           ;;
         (bindkeys)
